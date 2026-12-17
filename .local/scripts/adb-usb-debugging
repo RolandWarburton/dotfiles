@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# adb-usb-debugging - bring an Android device online over USB, explaining
+# whatever is blocking it.
+#
+# Usage: adb-usb-debugging [--notify]
+#
+#   --notify  also send desktop notifications when the phone is online or needs
+#             its authorization prompt accepted (used by adb-usb.service)
+#
+# Shows the state of adb (version, server, attached devices), then waits for a
+# USB device to come online. USB debugging can't be enabled from this side, so
+# the job here is to say which step is missing: cable, the phone's developer
+# settings, the authorization prompt, or host udev permissions.
+
+set -euo pipefail
+
+wait_timeout=60
+notify=false
+
+case "${1:-}" in
+  "") ;;
+  --notify) notify=true ;;
+  *)
+    echo "usage: adb-usb-debugging [--notify]" >&2
+    exit 2
+    ;;
+esac
+
+# Best effort: a missing notification daemon must not fail the run.
+send_notification() {
+  "$notify" || return 0
+  notify-send -a adb -i phone "$1" "$2" 2>/dev/null || true
+}
+
+# True if an adb server is already listening. Any adb client command would start
+# one, so ask the port directly.
+server_running() {
+  (exec 3<>"/dev/tcp/127.0.0.1/${ANDROID_ADB_SERVER_PORT:-5037}") 2>/dev/null
+}
+
+# Print every device adb knows about, over any transport.
+# Only USB transports carry a usb:<path> field in `adb devices -l`.
+list_devices() {
+  adb devices -l | awk '
+    NR>1 && NF {
+      state = ($2=="no") ? "no permissions" : $2
+      via = / usb:/ ? "usb" : ($1 ~ /^emulator-/ ? "emulator" : "network")
+      printf "      %-24s %-15s %s\n", $1, state, via
+      n++
+    }
+    END { if (!n) print "      (none)" }'
+}
+
+# Print "<serial> <state>" for a USB device, preferring one that is online.
+usb_device() {
+  adb devices -l | awk '
+    NR>1 && / usb:/ {
+      if (best=="" || (!online && $2=="device")) best=$1" "$2
+      if ($2=="device") online=1
+    }
+    END { if (best!="") print best }'
+}
+
+hint() {
+  case "$1" in
+    "")
+      echo "==> No USB device visible to adb. Check that:"
+      echo "    - the cable carries data, not just charge"
+      echo "    - Developer options -> USB debugging is on"
+      echo "      (unlock via Settings -> About phone -> tap Build number 7 times)"
+      ;;
+    unauthorized|authorizing)
+      echo "==> Unlock the phone and accept 'Allow USB debugging?'"
+      echo "    No prompt? Replug, or use 'Revoke USB debugging authorizations'."
+      ;;
+    no) # "no permissions (...)"
+      echo "==> This user can't access the USB device. Check the udev rules"
+      echo "    (android-sdk-platform-tools-common) and plugdev membership,"
+      echo "    then replug."
+      ;;
+    *)
+      echo "==> Device is '$1'. Try unplugging and replugging it."
+      ;;
+  esac
+}
+
+command -v adb >/dev/null 2>&1 || {
+  echo "error: missing required command: adb (android-tools-adb)" >&2
+  exit 1
+}
+
+server="already running"
+if ! server_running; then
+  server="started"
+  adb start-server >/dev/null 2>&1 || {
+    echo "error: could not start the adb server; try 'adb start-server'." >&2
+    exit 1
+  }
+fi
+
+echo "==> adb status"
+echo "    Version: $(adb version | awk 'NR==1{print $NF}')"
+echo "    Server:  $server"
+echo "    Devices:"
+list_devices
+
+deadline=$((SECONDS + wait_timeout))
+last="none"
+while :; do
+  read -r serial state < <(usb_device) || true
+  [ "$state" = "device" ] && break
+  # Only speak up when the state changes, not on every poll.
+  if [ "$state" != "$last" ]; then
+    hint "$state"
+    if [ "$state" = "unauthorized" ]; then
+      send_notification "Phone needs authorization" "Unlock it and accept 'Allow USB debugging?'"
+    fi
+  fi
+  last="$state"
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "error: no USB device came online within ${wait_timeout}s." >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+model="$(adb -s "$serial" shell getprop ro.product.model 2>/dev/null </dev/null | tr -d '\r')" || true
+echo "==> Online: $serial${model:+ ($model)}"
+send_notification "Phone connected" "${model:-$serial} is ready for adb"
+echo "==> Ready. Use 'adb -d ...' to target USB if Wi-Fi is connected too."

@@ -34,6 +34,7 @@ alias hibernate='systemctl hibernate'
 alias dbusps='ps -o pid,ppid,command -C dbus-daemon'
 alias imv='imv-wayland'
 alias wcall='count_lines'
+alias adb-toggle-usb-service='adb_toggle_usb_service'
 alias weather='curl "wttr.in/melbourne"'
 alias sgpt="sgpt --role=programmer"
 alias lf="lfcd"
